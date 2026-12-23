@@ -1,244 +1,114 @@
-import ctypes
-from ctypes import wintypes
-import winreg
-from typing import Any, Dict, List
+"""Attached displays: identity from EDID, current mode from Win32."""
 
-# Common 3-letter PNP Manufacturer IDs to human-readable names
-PNP_MANUFACTURERS = {
-    "CMN": "Chimei Innolux",
-    "AUO": "AU Optronics",
-    "BOE": "BOE Technology",
-    "LGD": "LG Display",
-    "SEC": "Samsung",
-    "SAM": "Samsung",
-    "SHP": "Sharp",
-    "IVO": "InfoVision Optoelectronics",
-    "CPT": "Chunghwa Picture Tubes",
-    "DEL": "Dell",
-    "HPN": "HP",
-    "HPC": "HP",
-    "LNV": "Lenovo",
-    "LEN": "Lenovo",
-    "SNY": "Sony",
-    "ACR": "Acer",
-    "ASU": "ASUS",
-    "BEN": "BenQ",
-    "AOC": "AOC",
-    "MSI": "MSI",
-    "VSC": "ViewSonic",
-    "APL": "Apple",
-    "HWP": "HP",
-}
+import ctypes
+import math
+from ctypes import wintypes
+from typing import Any, Dict, Optional
+
+from .gpu_info import classify
+from .utils import registry, to_int
+from .wmi_snapshot import fragment
+
+# EDID three-letter manufacturer codes for common panel and monitor makers.
+MAKERS = {"CMN": "Innolux", "AUO": "AU Optronics", "BOE": "BOE", "LGD": "LG Display", "SDC": "Samsung Display",
+          "SEC": "Samsung", "SAM": "Samsung", "SHP": "Sharp", "IVO": "InfoVision", "CSO": "CSOT", "DEL": "Dell",
+          "HWP": "HP", "HPN": "HP", "LEN": "Lenovo", "ACR": "Acer", "AUS": "ASUS", "BNQ": "BenQ", "AOC": "AOC",
+          "MSI": "MSI", "VSC": "ViewSonic", "APP": "Apple", "GSM": "LG", "PHL": "Philips", "SNY": "Sony",
+          "IVM": "iiyama", "GBT": "Gigabyte", "HSD": "HannStar", "NEC": "NEC", "XMI": "Xiaomi"}
+# D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY
+LINKS = {0: "VGA", 4: "DVI", 5: "HDMI", 6: "Built-in (LVDS)", 10: "DisplayPort", 11: "Built-in (eDP)",
+         13: "Built-in", 15: "Miracast (wireless)", 16: "Indirect (USB or virtual)", 17: "Virtual",
+         0x80000000: "Built-in"}
+BUILT_IN = {6, 11, 13, 0x80000000}
 
 
 class DEVMODEW(ctypes.Structure):
-    _fields_ = [
-        ("dmDeviceName", wintypes.WCHAR * 32),
-        ("dmSpecVersion", wintypes.WORD),
-        ("dmDriverVersion", wintypes.WORD),
-        ("dmSize", wintypes.WORD),
-        ("dmDriverExtra", wintypes.WORD),
-        ("dmFields", wintypes.DWORD),
-        ("dmPositionX", wintypes.LONG),
-        ("dmPositionY", wintypes.LONG),
-        ("dmDisplayOrientation", wintypes.DWORD),
-        ("dmDisplayFixedOutput", wintypes.DWORD),
-        ("dmColor", wintypes.SHORT),
-        ("dmDuplex", wintypes.SHORT),
-        ("dmYResolution", wintypes.SHORT),
-        ("dmTTOption", wintypes.SHORT),
-        ("dmCollate", wintypes.SHORT),
-        ("dmFormName", wintypes.WCHAR * 32),
-        ("dmLogPixels", wintypes.WORD),
-        ("dmBitsPerPel", wintypes.DWORD),
-        ("dmPelsWidth", wintypes.DWORD),
-        ("dmPelsHeight", wintypes.DWORD),
-        ("dmDisplayFlags", wintypes.DWORD),
-        ("dmDisplayFrequency", wintypes.DWORD),
-        # The trailing fields are unused here but must be declared: EnumDisplaySettingsW
-        # writes a full DEVMODEW record, so a short structure would be overrun.
-        ("dmICMMethod", wintypes.DWORD),
-        ("dmICMIntent", wintypes.DWORD),
-        ("dmMediaType", wintypes.DWORD),
-        ("dmDitherType", wintypes.DWORD),
-        ("dmReserved1", wintypes.DWORD),
-        ("dmReserved2", wintypes.DWORD),
-        ("dmPanningWidth", wintypes.DWORD),
-        ("dmPanningHeight", wintypes.DWORD),
-    ]
+    _fields_ = [("name", wintypes.WCHAR * 32), ("spec", wintypes.WORD), ("driver", wintypes.WORD),
+                ("size", wintypes.WORD), ("extra", wintypes.WORD), ("fields", wintypes.DWORD),
+                ("x", wintypes.LONG), ("y", wintypes.LONG), ("orientation", wintypes.DWORD),
+                ("fixed", wintypes.DWORD), ("shorts", ctypes.c_short * 5), ("form", wintypes.WCHAR * 32),
+                ("log_pixels", wintypes.WORD), ("bpp", wintypes.DWORD), ("width", wintypes.DWORD),
+                ("height", wintypes.DWORD), ("flags", wintypes.DWORD), ("frequency", wintypes.DWORD),
+                ("rest", wintypes.DWORD * 8)]
 
 
 class DISPLAY_DEVICEW(ctypes.Structure):
-    _fields_ = [
-        ("cb", wintypes.DWORD),
-        ("DeviceName", wintypes.WCHAR * 32),
-        ("DeviceString", wintypes.WCHAR * 128),
-        ("StateFlags", wintypes.DWORD),
-        ("DeviceID", wintypes.WCHAR * 128),
-        ("DeviceKey", wintypes.WCHAR * 128),
-    ]
+    _fields_ = [("cb", wintypes.DWORD), ("name", wintypes.WCHAR * 32), ("string", wintypes.WCHAR * 128),
+                ("flags", wintypes.DWORD), ("id", wintypes.WCHAR * 128), ("key", wintypes.WCHAR * 128)]
 
 
-def _get_registry_edid_names() -> Dict[str, str]:
-    """Inspect Windows Registry for EDID monitor names and descriptors."""
-    names = {}
-    base_key = r"SYSTEM\CurrentControlSet\Enum\DISPLAY"
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_key) as hkey:
-            num_subkeys = winreg.QueryInfoKey(hkey)[0]
-            for i in range(num_subkeys):
-                pnp_id = winreg.EnumKey(hkey, i)
-                try:
-                    with winreg.OpenKey(hkey, pnp_id) as hsub1:
-                        num_devs = winreg.QueryInfoKey(hsub1)[0]
-                        for j in range(num_devs):
-                            dev_id = winreg.EnumKey(hsub1, j)
-                            param_path = f"{pnp_id}\\{dev_id}\\Device Parameters"
-                            try:
-                                with winreg.OpenKey(hkey, param_path) as hparam:
-                                    edid, _ = winreg.QueryValueEx(hparam, "EDID")
-                                    # Search ASCII monitor descriptor blocks in EDID
-                                    for offset in [54, 72, 90, 108]:
-                                        if offset + 18 <= len(edid):
-                                            # Tag 0xFC = Monitor Name
-                                            if edid[offset:offset + 4] == b"\x00\x00\x00\xfc":
-                                                raw_name = edid[offset + 5:offset + 18].decode("ascii", errors="ignore").strip()
-                                                if raw_name:
-                                                    names[pnp_id.upper()] = raw_name
-                                                    break
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
-    except Exception:
-        pass
-    return names
+def parse_edid(edid: Optional[bytes]) -> Dict[str, Any]:
+    """Maker, name, native resolution, diagonal and year from a raw EDID block."""
+    if not isinstance(edid, bytes) or len(edid) < 128 or edid[:8] != b"\x00\xff\xff\xff\xff\xff\xff\x00":
+        return {}
+    word = int.from_bytes(edid[8:10], "big")
+    code = "".join(chr(((word >> shift) & 31) + 64) for shift in (10, 5, 0))
+    name = None
+    for offset in (54, 72, 90, 108):
+        if edid[offset:offset + 4] == b"\x00\x00\x00\xfc":
+            name = edid[offset + 5:offset + 18].split(b"\n")[0].decode("ascii", "ignore").strip() or None
+    # The first detailed timing is the panel's native mode; it also carries its size in mm.
+    timing = edid[54:72]
+    width = height = diagonal = None
+    if timing[0] or timing[1]:
+        width, height = timing[2] | (timing[4] & 0xF0) << 4, timing[5] | (timing[7] & 0xF0) << 4
+        across, down = timing[12] | (timing[14] & 0xF0) << 4, timing[13] | (timing[14] & 0x0F) << 8
+        if not (across and down):
+            across, down = edid[21] * 10, edid[22] * 10
+        if across > 100 and down > 60:
+            diagonal = round(math.hypot(across, down) / 25.4, 1)
+    return {"code": code, "maker": MAKERS.get(code, code), "name": name,
+            "native": (width, height) if width and height else None, "diagonal": diagonal,
+            "year": 1990 + edid[17] if edid[17] else None}
 
 
-def get_display_info() -> Dict[str, Any]:
-    """Retrieve all connected displays with native Win32 resolutions, refresh rates (Hz), and real monitor names."""
+def get_display_info(snapshot=None) -> Dict[str, Any]:
     user32 = ctypes.windll.user32
-    edid_names = _get_registry_edid_names()
-
-    displays: List[Dict[str, Any]] = []
-    adapter_idx = 0
-
+    links = {str(r.get("InstanceName", "")).upper().rsplit("_", 1)[0]: to_int(r.get("VideoOutputTechnology"))
+             for r in fragment(snapshot, "monitor_links")}
+    displays = []
+    index = 0
     while True:
-        dd = DISPLAY_DEVICEW()
-        dd.cb = ctypes.sizeof(DISPLAY_DEVICEW)
-        if not user32.EnumDisplayDevicesW(None, adapter_idx, ctypes.byref(dd), 0):
+        adapter = DISPLAY_DEVICEW(cb=ctypes.sizeof(DISPLAY_DEVICEW))
+        if not user32.EnumDisplayDevicesW(None, index, ctypes.byref(adapter), 0):
             break
+        index += 1
+        if not adapter.flags & 0x1:  # DISPLAY_DEVICE_ATTACHED_TO_DESKTOP
+            continue
+        monitor = DISPLAY_DEVICEW(cb=ctypes.sizeof(DISPLAY_DEVICEW))
+        # Flag 1 returns the interface path, \\?\DISPLAY#CMN14C3#4&1112cff6&0&UID265988#{...},
+        # which identifies this exact screen in both the registry and WMI.
+        found = user32.EnumDisplayDevicesW(adapter.name, 0, ctypes.byref(monitor), 1)
+        parts = monitor.id.split("#") if found else []
+        instance = f"DISPLAY\\{parts[1]}\\{parts[2]}" if len(parts) >= 3 else ""
+        edid = parse_edid(registry(rf"SYSTEM\CurrentControlSet\Enum\{instance}\Device Parameters", "EDID")
+                          if instance else None)
+        link = links.get(instance.upper())
 
-        # Check if attached to desktop (DISPLAY_DEVICE_ATTACHED_TO_DESKTOP = 0x1)
-        if dd.StateFlags & 0x1:
-            is_primary = bool(dd.StateFlags & 0x4)  # DISPLAY_DEVICE_PRIMARY_DEVICE
-
-            # Query the monitor attached to this display adapter
-            mon_dd = DISPLAY_DEVICEW()
-            mon_dd.cb = ctypes.sizeof(DISPLAY_DEVICEW)
-            monitor_found = user32.EnumDisplayDevicesW(dd.DeviceName, 0, ctypes.byref(mon_dd), 0)
-
-            dev_id_str = mon_dd.DeviceID if monitor_found else ""
-            dev_str = mon_dd.DeviceString if monitor_found else dd.DeviceString
-
-            # Parse Hardware ID to resolve Vendor & Model
-            # Format: MONITOR\CMN14C3\{...}
-            pnp_code = ""
-            if "MONITOR\\" in dev_id_str.upper():
-                parts = dev_id_str.upper().split("MONITOR\\")
-                if len(parts) > 1:
-                    pnp_code = parts[1].split("\\")[0]
-
-            friendly_name = ""
-            if pnp_code in edid_names and edid_names[pnp_code]:
-                friendly_name = edid_names[pnp_code]
-
-            # Parse 3-letter vendor
-            vendor_3 = pnp_code[:3] if len(pnp_code) >= 3 else ""
-            mfg_name = PNP_MANUFACTURERS.get(vendor_3, "")
-            model_code = pnp_code[3:] if len(pnp_code) > 3 else pnp_code
-
-            # Construct clean, accurate display name
-            if friendly_name:
-                if mfg_name and mfg_name.lower() not in friendly_name.lower():
-                    disp_name = f"{mfg_name} {friendly_name}"
-                else:
-                    disp_name = friendly_name
-            elif mfg_name and model_code:
-                disp_name = f"{mfg_name} Panel ({pnp_code})"
-            elif dev_str and dev_str != "Generic PnP Monitor":
-                disp_name = dev_str
-            elif is_primary:
-                disp_name = f"Internal Laptop Display ({pnp_code or 'Built-in'})"
-            else:
-                disp_name = f"External Monitor ({pnp_code or f'Display {len(displays) + 1}'})"
-
-            # Query exact resolution, color depth, and refresh rate via EnumDisplaySettingsW
-            dm = DEVMODEW()
-            dm.dmSize = ctypes.sizeof(DEVMODEW)
-            ENUM_CURRENT_SETTINGS = -1
-
-            width = 0
-            height = 0
-            refresh_rate = 0
-            bpp = 0
-
-            if user32.EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
-                width = int(dm.dmPelsWidth)
-                height = int(dm.dmPelsHeight)
-                refresh_rate = int(dm.dmDisplayFrequency)
-                bpp = int(dm.dmBitsPerPel)
-
-            resolution_str = f"{width} x {height}" if width and height else "Not reported"
-            refresh_str = f"{refresh_rate} Hz" if refresh_rate > 0 else "Not reported"
-            depth_str = f"{bpp}-bit" if bpp > 0 else "Not reported"
-
-            displays.append({
-                "index": len(displays) + 1,
-                "name": disp_name,
-                "adapter": dd.DeviceString,
-                "hardware_id": pnp_code or "N/A",
-                "resolution": resolution_str,
-                "width": width,
-                "height": height,
-                "refresh_rate": refresh_str,
-                "refresh_rate_int": refresh_rate,
-                "color_depth": depth_str,
-                "is_primary": is_primary,
-                "device_name": dd.DeviceName,
-            })
-
-        adapter_idx += 1
-
-    # Fallback if no displays returned
-    if not displays:
+        mode = DEVMODEW(size=ctypes.sizeof(DEVMODEW))
+        ok = user32.EnumDisplaySettingsW(adapter.name, -1, ctypes.byref(mode))
+        maker, name = edid.get("maker"), edid.get("name")
+        if name and maker and maker.lower() not in name.lower():
+            name = f"{maker} {name}"
+        # A software display claims whatever connector it likes, so its link is not shown.
+        virtual = classify(adapter.string, adapter.id) == "virtual"
+        built_in = link in BUILT_IN if link is not None and not virtual else None
         displays.append({
-            "index": 1,
-            "name": "Internal Laptop Screen",
-            "adapter": "Default Graphics Adapter",
-            "hardware_id": "Built-in",
-            "resolution": "1366 x 768",
-            "width": 1366,
-            "height": 768,
-            "refresh_rate": "60 Hz",
-            "refresh_rate_int": 60,
-            "color_depth": "32-bit",
-            "is_primary": True,
-            "device_name": "\\\\.\\DISPLAY1",
+            "name": name or (f"{maker} {'panel' if built_in else 'display'}" if maker else None) or "Unnamed display",
+            "panel_id": parts[1] if len(parts) >= 3 else None,
+            "mode": f"{mode.width} × {mode.height}" if ok and mode.width else None,
+            "refresh": f"{mode.frequency} Hz" if ok and mode.frequency > 1 else None,
+            "native": "{} × {}".format(*edid["native"]) if edid.get("native") else None,
+            # A rotated screen reports its sides swapped, so compare them unordered.
+            "is_native": (sorted(edid["native"]) == sorted((mode.width, mode.height))
+                          if ok and edid.get("native") else None),
+            "size": f"{edid['diagonal']}\"" if edid.get("diagonal") else None,
+            "year": edid.get("year"),
+            "link": "Virtual (software)" if virtual else LINKS.get(link),
+            "virtual": virtual,
+            "built_in": built_in,
+            "is_primary": bool(adapter.flags & 0x4),
+            "adapter": adapter.string or None,
         })
-
-    primary_res = displays[0]["resolution"]
-    primary_rate = displays[0]["refresh_rate"]
-    for d in displays:
-        if d.get("is_primary"):
-            primary_res = d["resolution"]
-            primary_rate = d["refresh_rate"]
-            break
-
-    return {
-        "display_count": len(displays),
-        "primary_resolution": primary_res,
-        "primary_refresh_rate": primary_rate,
-        "displays": displays,
-    }
-
+    displays.sort(key=lambda d: not d["is_primary"])
+    return {"displays": displays}

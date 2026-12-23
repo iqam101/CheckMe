@@ -1,7 +1,7 @@
-# CheckMe Hardware & System Auditor Dependencies
-customtkinter>=6.0.0
-darkdetect>=0.8.0
+# The app
 psutil>=7.0.0
-pillow>=11.0.0
-opencv-python>=4.9.0
+pywebview>=6.2.1
+
+# Building the installer and the logo
 pyinstaller>=6.10.0
+pillow>=11.0.0

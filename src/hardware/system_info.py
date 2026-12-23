@@ -1,219 +1,147 @@
-import ctypes
-import datetime
-import threading
-from typing import Any, Dict
+"""Machine identity, Windows, firmware and mainboard."""
 
-import psutil
+import re
+import urllib.parse
+import winreg
+from typing import Any, Dict, List, Optional
 
-from .utils import get_firmware_type, get_registry_value, get_secure_boot_state
-from .wmi_snapshot import fragment
+from . import native
+from .utils import cim_date, clean, registry, to_int
+from .wmi_snapshot import first, fragment
 
-# Win32_OperatingSystem.LicenseStatus / SoftwareLicensingProduct.LicenseStatus values.
-LICENSE_STATUS = {
-    0: "Unlicensed (not activated)",
-    1: "Activated (genuine)",
-    2: "Activated - initial grace period",
-    3: "Activated - additional grace period",
-    4: "Non-genuine grace period",
-    5: "Notification mode (not activated)",
-    6: "Extended grace period",
-}
+_BIOS_KEY = r"HARDWARE\DESCRIPTION\System\BIOS"
+_NT_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+
+LICENSE_STATUS = {0: "Not activated", 1: "Activated", 2: "Grace period", 3: "Grace period",
+                  4: "Non-genuine grace period", 5: "Not activated (notification mode)", 6: "Extended grace period"}
+
+_SUFFIX = re.compile(r",?\s+(Inc|Corporation|Corp|Co|Ltd|LLC)\.?(,?\s*Ltd\.?)?$", re.I)
 
 
-def _get_display_scaling() -> str:
-    """Read the real system DPI and its scaling percentage."""
-    try:
-        # Available on Windows 10 1607 and later.
-        dpi = ctypes.windll.user32.GetDpiForSystem()
-        if dpi and dpi > 0:
-            return f"{dpi} DPI ({round(dpi / 96.0 * 100)}% scaling)"
-    except Exception:
-        pass
-    try:
-        hdc = ctypes.windll.user32.GetDC(0)
-        LOGPIXELSX = 88
-        dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, LOGPIXELSX)
-        ctypes.windll.user32.ReleaseDC(0, hdc)
-        if dpi and dpi > 0:
-            return f"{dpi} DPI ({round(dpi / 96.0 * 100)}% scaling)"
-    except Exception:
-        pass
-    return "Unknown"
+def _activation(snapshot) -> Dict[str, Any]:
+    records = fragment(snapshot, "licensing")
+    if not records:
+        return {"activation": None, "is_activated": None}
+    # Several keys can be installed; Windows is activated if any one of them is licensed.
+    best = next((r for r in records if to_int(r.get("LicenseStatus")) == 1), records[0])
+    status = to_int(best.get("LicenseStatus"))
+    channel = re.search(r"(OEM|RETAIL|VOLUME)", str(best.get("Description") or "").upper())
+    label = LICENSE_STATUS.get(status)
+    if status == 1 and channel:
+        label += f" ({channel.group(1).title() if channel.group(1) != 'OEM' else 'OEM'} licence)"
+    return {"activation": label, "is_activated": status == 1}
 
 
-def _first(data) -> Dict[str, Any]:
-    """Return the first record of a snapshot fragment, or an empty dict."""
-    if isinstance(data, list):
-        return next((d for d in data if isinstance(d, dict)), {})
-    return data if isinstance(data, dict) else {}
+def _secure_boot() -> Optional[str]:
+    state = registry(r"SYSTEM\CurrentControlSet\Control\SecureBoot\State", "UEFISecureBootEnabled")
+    if state is not None:
+        return "On" if to_int(state) == 1 else "Off"
+    return "Not available (legacy BIOS boot)" if native.firmware_type() == "Legacy BIOS" else None
 
 
-def _get_activation_status(snapshot=None) -> str:
-    """Query the Windows licensing service for the real activation state.
-
-    The previous implementation defaulted to 'Permanently Activated (Genuine)' whenever
-    the check failed, which reported unactivated machines as genuine. An unknown result
-    is now reported as unknown.
-    """
-    item = _first(fragment(snapshot, "licensing"))
-    if item:
-        if True:
-            try:
-                status = int(item.get("LicenseStatus"))
-            except (TypeError, ValueError):
-                status = None
-            if status is not None:
-                label = LICENSE_STATUS.get(status, f"Unrecognised license status ({status})")
-                desc = str(item.get("Description") or "")
-                if status == 1:
-                    if "OEM" in desc.upper():
-                        return "Activated (genuine, OEM digital license)"
-                    if "RETAIL" in desc.upper():
-                        return "Activated (genuine, retail license)"
-                    if "VOLUME" in desc.upper():
-                        return "Activated (genuine, volume license)"
-                return label
-
-    return "Could not be determined"
+def _support_url(brand: Optional[str], model: Optional[str], serial: Optional[str]) -> Optional[str]:
+    """The manufacturer's own support page for this machine."""
+    name, query = (brand or "").lower(), urllib.parse.quote_plus(model or "")
+    if "dell" in name:
+        tag = re.sub(r"[^A-Za-z0-9]", "", serial or "")
+        return f"https://www.dell.com/support/home/en-us/product-support/servicetag/{tag}/overview" if tag \
+            else "https://www.dell.com/support/home/"
+    if "lenovo" in name:
+        return f"https://pcsupport.lenovo.com/search?query={query}"
+    if name.startswith("hp") or "hewlett" in name:
+        return "https://support.hp.com/us-en/drivers"
+    for key, url in (("asus", "https://www.asus.com/support/"), ("acer", "https://www.acer.com/support"),
+                     ("micro-star", "https://www.msi.com/support"), ("msi", "https://www.msi.com/support"),
+                     ("microsoft", "https://support.microsoft.com/surface"),
+                     ("samsung", "https://www.samsung.com/support/"),
+                     ("gigabyte", "https://www.gigabyte.com/Support"),
+                     ("toshiba", "https://support.dynabook.com/"), ("dynabook", "https://support.dynabook.com/")):
+        if key in name:
+            return url
+    return None
 
 
 def get_system_info(snapshot=None) -> Dict[str, Any]:
-    """Retrieve full system identity, Windows OS, Product ID, Device ID, and BIOS specs.
-    Only returns real hardware and OS attributes queried dynamically from the host machine.
-    """
-    info: Dict[str, Any] = {
-        "brand": "Unknown",
-        "model": "Unknown",
-        "system_sku": "N/A",
-        "serial_number": "N/A",
-        "system_type": "x64-based PC",
-        "os_name": "Microsoft Windows",
-        "os_version": "Unknown",
-        "os_build": "Unknown",
-        "os_arch": "64-bit",
-        "product_id": "N/A",
-        "device_id": "N/A",
-        "activation_status": "Unknown",
-        "install_date": "N/A",
-        "bios_vendor": "Unknown",
-        "bios_version": "Unknown",
-        "bios_date": "N/A",
-        "bios_post_time": "Not Available",
-        "bios_type": "UEFI",
-        "smbios_version": "N/A",
+    machine, os_, bios = (first(snapshot, k) for k in ("computer_system", "operating_system", "bios"))
+    brand = clean(registry(_BIOS_KEY, "SystemManufacturer")) or clean(machine.get("Manufacturer"))
+    model = clean(registry(_BIOS_KEY, "SystemProductName")) or clean(machine.get("Model"))
+    # Lenovo puts a machine-type code in ProductName and the retail name in SystemFamily.
+    family = clean(registry(_BIOS_KEY, "SystemFamily"))
+    if brand and "lenovo" in brand.lower() and family and model and family != model:
+        model = f"{family} ({model})"
+    serial = clean(bios.get("SerialNumber"))
+    # PCSystemType: 1 desktop, 2 mobile, 3 workstation, 4+ servers and appliances.
+    kind = to_int(machine.get("PCSystemType"))
+    dpi = to_int(registry(r"Control Panel\Desktop\WindowMetrics", "AppliedDPI", winreg.HKEY_CURRENT_USER))
+    post_ms = to_int(registry(r"SYSTEM\CurrentControlSet\Control\Session Manager\Power", "FwPOSTTime"))
+    build = clean(os_.get("BuildNumber"))
+    revision = registry(_NT_KEY, "UBR")
+    major, minor = bios.get("SMBIOSMajorVersion"), bios.get("SMBIOSMinorVersion")
+
+    return {
+        "brand": brand,
+        "model": model,
+        "name": " ".join(p for p in (_SUFFIX.sub("", brand or ""), model) if p) or None,
+        "serial": serial,
+        "sku": clean(registry(_BIOS_KEY, "SystemSKU")) or clean(machine.get("SystemSKUNumber")),
+        "is_laptop": None if kind is None else kind == 2,
+        "os_name": clean(str(os_.get("Caption") or "").replace("Microsoft ", "")),
+        "os_release": clean(registry(_NT_KEY, "DisplayVersion")),
+        "os_build": f"{build}.{revision}" if build and revision is not None else build,
+        "os_arch": clean(os_.get("OSArchitecture")),
+        "os_installed": cim_date(os_.get("InstallDate"), local=True),
+        "product_id": clean(registry(_NT_KEY, "ProductId")),
+        **_activation(snapshot),
+        "scaling": f"{round(dpi / 96 * 100)}%" if dpi else None,
+        "firmware_mode": native.firmware_type(),
+        "secure_boot": _secure_boot(),
+        "tpm": native.tpm_state(),
+        "bios_vendor": clean(registry(_BIOS_KEY, "BIOSVendor")) or clean(bios.get("Manufacturer")),
+        "bios_version": clean(registry(_BIOS_KEY, "BIOSVersion")) or clean(bios.get("SMBIOSBIOSVersion")),
+        "bios_date": cim_date(bios.get("ReleaseDate")),
+        "smbios": f"{major}.{minor}" if major is not None and minor is not None else None,
+        "post_time": f"{post_ms / 1000:.1f} seconds" if post_ms else None,
+        "support_url": _support_url(brand, model, serial),
     }
 
-    # 1. Query Registry HKLM\HARDWARE\DESCRIPTION\System\BIOS (Fast & Universal)
-    reg_mfg = get_registry_value(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemManufacturer")
-    reg_model = get_registry_value(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName")
-    reg_sku = get_registry_value(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemSKU")
-    reg_family = get_registry_value(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemFamily")
-    reg_bios_vendor = get_registry_value(r"HARDWARE\DESCRIPTION\System\BIOS", "BIOSVendor")
-    reg_bios_version = get_registry_value(r"HARDWARE\DESCRIPTION\System\BIOS", "BIOSVersion")
-    reg_bios_date = get_registry_value(r"HARDWARE\DESCRIPTION\System\BIOS", "BIOSReleaseDate")
 
-    if reg_mfg and reg_mfg.strip():
-        info["brand"] = reg_mfg.strip()
-    if reg_model and reg_model.strip():
-        info["model"] = reg_model.strip()
-    if reg_sku and reg_sku.strip():
-        info["system_sku"] = reg_sku.strip()
-    elif reg_family and reg_family.strip():
-        info["system_sku"] = reg_family.strip()
+def get_board_info(snapshot=None) -> Dict[str, Any]:
+    board = first(snapshot, "baseboard")
+    system_devices = [str(d.get("Name") or "") for d in fragment(snapshot, "pnp") if d.get("PNPClass") == "System"]
 
-    if reg_bios_vendor and reg_bios_vendor.strip():
-        info["bios_vendor"] = reg_bios_vendor.strip()
-    if reg_bios_version and reg_bios_version.strip():
-        info["bios_version"] = reg_bios_version.strip()
-    if reg_bios_date and reg_bios_date.strip():
-        info["bios_date"] = reg_bios_date.strip()
+    def device(*needles: str) -> Optional[str]:
+        return next((n for n in system_devices if any(x in n for x in needles)), None)
 
-    # 2. Computer system, OS and BIOS records from the shared snapshot.
-    if True:
-        cs_data = _first(fragment(snapshot, "computer_system"))
-        if cs_data:
-            mfg = cs_data.get("Manufacturer")
-            if mfg and (info["brand"] == "Unknown" or not info["brand"]):
-                info["brand"] = str(mfg).strip()
-            mdl = cs_data.get("Model")
-            if mdl and (info["model"] == "Unknown" or not info["model"]):
-                info["model"] = str(mdl).strip()
-            st = cs_data.get("SystemType")
-            if st:
-                info["system_type"] = str(st).strip()
-            sku = cs_data.get("SystemSKUNumber")
-            if sku and str(sku).strip() and info["system_sku"] == "N/A":
-                info["system_sku"] = str(sku).strip()
+    microcode = None
+    raw = registry(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "Update Revision")
+    if isinstance(raw, bytes) and len(raw) >= 8:
+        # The revision sits in the high 32 bits of this 8-byte value.
+        value = int.from_bytes(raw[4:8], "little") or int.from_bytes(raw[:4], "little")
+        microcode = f"0x{value:X}" if value else None
 
-        os_data = _first(fragment(snapshot, "operating_system"))
-        if os_data:
-            info["os_name"] = os_data.get("Caption", "Microsoft Windows").replace("Microsoft ", "").strip()
-            info["os_version"] = str(os_data.get("Version", "Unknown"))
-            info["os_build"] = str(os_data.get("BuildNumber", "Unknown"))
-            info["os_arch"] = str(os_data.get("OSArchitecture", "64-bit"))
-            inst_date = os_data.get("InstallDate")
-            if inst_date:
-                try:
-                    if isinstance(inst_date, str) and "Date(" in inst_date:
-                        ts = int(inst_date.split("(")[1].split(")")[0]) / 1000.0
-                        info["install_date"] = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
-                    elif isinstance(inst_date, str):
-                        info["install_date"] = inst_date[:10]
-                except Exception:
-                    info["install_date"] = str(inst_date)
+    ports: List[str] = []
+    for port in fragment(snapshot, "port_connectors"):
+        external = clean(port.get("ExternalReferenceDesignator"))
+        if external and external not in ports:
+            ports.append(external)
 
-        bios_data = _first(fragment(snapshot, "bios"))
-        if bios_data:
-            if bios_data.get("Manufacturer") and (info["bios_vendor"] == "Unknown" or not info["bios_vendor"]):
-                info["bios_vendor"] = str(bios_data["Manufacturer"]).strip()
-            if bios_data.get("SMBIOSBIOSVersion") and (info["bios_version"] == "Unknown" or not info["bios_version"]):
-                info["bios_version"] = str(bios_data["SMBIOSBIOSVersion"]).strip()
-            serial = bios_data.get("SerialNumber")
-            if serial and str(serial).strip() and str(serial).strip().lower() != "to be filled by o.e.m.":
-                info["serial_number"] = str(serial).strip()
+    slots = []
+    for slot in fragment(snapshot, "system_slots"):
+        name = clean(slot.get("SlotDesignation"))
+        # Laptops publish rows of anonymous "Slot1..Slot12" for internal PCIe lanes. They are
+        # not sockets anyone can use, so only slots the firmware actually names are listed.
+        if not name or re.fullmatch(r"slot\s*\d*", name, re.I):
+            continue
+        slots.append({"name": name, "state": {3: "Free", 4: "In use"}.get(to_int(slot.get("CurrentUsage")))})
 
-            maj = bios_data.get("SMBIOSMajorVersion")
-            min_v = bios_data.get("SMBIOSMinorVersion")
-            if maj is not None and min_v is not None:
-                info["smbios_version"] = f"{maj}.{min_v}"
-
-            rel_date = bios_data.get("ReleaseDate")
-            if rel_date and info["bios_date"] == "N/A":
-                if isinstance(rel_date, str) and "Date(" in rel_date:
-                    try:
-                        ts = int(rel_date.split("(")[1].split(")")[0]) / 1000.0
-                        info["bios_date"] = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
-                    except Exception:
-                        info["bios_date"] = str(rel_date)
-                else:
-                    info["bios_date"] = str(rel_date).split("T")[0].split(" ")[0]
-
-    # Query Last BIOS Boot (POST) Time from Registry
-    fw_post = get_registry_value(r"SYSTEM\CurrentControlSet\Control\Session Manager\Power", "FwPOSTTime")
-    if fw_post and str(fw_post).isdigit() and int(fw_post) > 0:
-        post_sec = int(fw_post) / 1000.0
-        info["bios_post_time"] = f"{post_sec:.1f} seconds"
-
-    # 3. Product ID & Device ID
-    prod_id = get_registry_value(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductId")
-    if prod_id:
-        info["product_id"] = prod_id
-
-    guid = get_registry_value(r"SOFTWARE\Microsoft\Cryptography", "MachineGuid")
-    if guid:
-        info["device_id"] = f"{{{guid}}}"
-
-    # Page File Memory (Live from psutil swap memory)
-    try:
-        swap = psutil.swap_memory()
-        info["page_file"] = f"{swap.used // (1024 * 1024):,} MB used, {swap.total // (1024 * 1024):,} MB allocated"
-    except Exception:
-        info["page_file"] = "Managed by Windows"
-
-    # 4. Real firmware type, Secure Boot state, display scaling and activation status.
-    info["bios_type"] = get_firmware_type()
-    info["secure_boot"] = get_secure_boot_state()
-    info["system_dpi"] = _get_display_scaling()
-    info["activation_status"] = _get_activation_status(snapshot)
-
-    return info
+    return {
+        "manufacturer": clean(registry(_BIOS_KEY, "BaseBoardManufacturer")) or clean(board.get("Manufacturer")),
+        "model": clean(registry(_BIOS_KEY, "BaseBoardProduct")) or clean(board.get("Product")),
+        "revision": clean(registry(_BIOS_KEY, "BaseBoardVersion")) or clean(board.get("Version")),
+        "serial": clean(board.get("SerialNumber")),
+        "host_bridge": device("Host Bridge", "DRAM Registers") or device("Root Complex"),
+        "io_controller": device("LPC Controller", "LPC/eSPI", "eSPI Controller"),
+        "microcode": microcode,
+        "ports": ports,
+        "slots": slots,
+    }

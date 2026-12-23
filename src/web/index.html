@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: mediastream:; script-src 'self' 'unsafe-inline' 'unsafe-eval'">
+<title>CheckMe</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="glow" aria-hidden="true"></div>
+<div class="shell">
+  <nav class="side" aria-label="Pages">
+    <div class="brand"><img src="logo.png" alt=""><div><strong>CheckMe</strong><span id="version"></span></div></div>
+    <div id="nav"></div>
+    <div class="side-foot">
+      <button class="nav-item" id="update-button"><svg><use href="#i-update"/></svg><span>Check for updates</span><i class="dot" hidden></i></button>
+      <button class="nav-item" id="theme-button"><svg><use href="#i-theme"/></svg><span>Light mode</span></button>
+    </div>
+  </nav>
+  <div class="content">
+    <header class="top">
+      <div class="search">
+        <svg><use href="#i-search"/></svg>
+        <input id="search" type="search" placeholder="Search every reading" aria-label="Search every reading" autocomplete="off" spellcheck="false">
+        <kbd>Ctrl K</kbd>
+      </div>
+      <button class="btn" id="rescan">Scan again</button>
+      <button class="btn primary" id="export">Export report</button>
+    </header>
+    <main id="page" tabindex="-1"></main>
+  </div>
+</div>
+
+<dialog id="update-dialog" aria-labelledby="update-title">
+  <h2 id="update-title"></h2>
+  <p id="update-text"></p>
+  <div id="update-notes" class="notes" hidden></div>
+  <div class="meter" id="update-meter" hidden><i></i></div>
+  <div class="actions"><button class="btn" id="update-close">Close</button><button class="btn primary" id="update-go" hidden></button></div>
+</dialog>
+<div id="screen-test" hidden></div>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-overview" viewBox="0 0 24 24"><path d="M4 13a8 8 0 1 1 16 0M12 13l4-4M5 18h14"/></symbol>
+    <symbol id="i-processor" viewBox="0 0 24 24"><path d="M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4"/></symbol>
+    <symbol id="i-battery" viewBox="0 0 24 24"><path d="M3 8h15v8H3zM21 11v2M6 11v2M9 11v2M12 11v2"/></symbol>
+    <symbol id="i-storage" viewBox="0 0 24 24"><path d="M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01"/></symbol>
+    <symbol id="i-graphics" viewBox="0 0 24 24"><path d="M3 4h18v12H3zM9 20h6M12 16v4"/></symbol>
+    <symbol id="i-devices" viewBox="0 0 24 24"><path d="M2 9a15 15 0 0 1 20 0M5.5 13a10 10 0 0 1 13 0M9 16.5a5 5 0 0 1 6 0M12 20h.01"/></symbol>
+    <symbol id="i-system" viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></symbol>
+    <symbol id="i-live" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+    <symbol id="i-tests" viewBox="0 0 24 24"><path d="M9 4h6v3H9zM7 5H5v16h14V5h-2M9 14l2 2 4-4"/></symbol>
+    <symbol id="i-update" viewBox="0 0 24 24"><path d="M12 4v11M8 11l4 4 4-4M5 20h14"/></symbol>
+    <symbol id="i-theme" viewBox="0 0 24 24"><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14M16 16l4 4"/></symbol>
+  </defs>
+</svg>
+<script src="app.js"></script>
+</body>
+</html>

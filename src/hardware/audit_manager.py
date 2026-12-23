@@ -1,278 +1,138 @@
-import concurrent.futures
-from typing import Any, Dict, List
+"""Runs a full scan and scores the result."""
 
-from .battery_info import get_battery_info, prefetch_battery_report
-from .board_slots import get_board_and_slots_info
-from .cooling_info import get_cooling_info
+import datetime
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List
+
+from .battery_info import get_battery_info
 from .cpu_info import get_cpu_info
+from .devices_info import get_devices_info
 from .display_info import get_display_info
 from .gpu_info import get_gpu_info
 from .memory_info import get_memory_info
-from .network_info import get_bluetooth_info, get_wifi_info
-from .online_specs import fetch_online_model_specs
-from .performance import PerformanceMonitor
 from .storage_info import get_storage_info
-from .system_info import get_system_info
-from .technical_info import get_technical_specs
-from .utils import run_powershell_text
-from .wmi_snapshot import collect_snapshot
+from .system_info import get_board_info, get_system_info
+from .wmi_snapshot import GROUPS, _run
 
-# Score deductions. Kept in one place so the scoring is auditable rather than scattered
-# through the evaluation code.
-PENALTY_BATTERY_GOOD = 5
-PENALTY_BATTERY_MODERATE = 15
-PENALTY_BATTERY_DEGRADED = 30
-PENALTY_BATTERY_CRITICAL = 45
-PENALTY_HDD_SYSTEM_DRIVE = 20
-PENALTY_LOW_RAM = 15
-PENALTY_SINGLE_CHANNEL = 5
-PENALTY_DISK_UNHEALTHY = 25
-PENALTY_VOLUME_NEARLY_FULL = 5
-PENALTY_NOT_ACTIVATED = 10
+log = logging.getLogger("checkme")
 
-MIN_SCORE = 10
-MAX_SCORE = 100
+COLLECTORS: Dict[str, Callable] = {
+    "system": get_system_info, "board": get_board_info, "cpu": get_cpu_info, "memory": get_memory_info,
+    "storage": get_storage_info, "gpu": get_gpu_info, "display": get_display_info, "devices": get_devices_info,
+}
 
 
-class SystemAuditor:
-    """Orchestrates hardware inspection across all subsystems and scores the result."""
+def run_audit(progress: Callable[[int], None] = lambda percent: None) -> Dict[str, Any]:
+    """Scan the machine. `progress` receives 0-100 as each source finishes."""
+    snapshot: Dict[str, Any] = {}
+    done = 0
+    steps = len(GROUPS) + 2
+    progress(5)
+    with ThreadPoolExecutor(max_workers=steps) as pool:
+        battery = pool.submit(get_battery_info, {})
+        futures = [pool.submit(_run, group) for group in GROUPS]
+        for future in futures:
+            snapshot.update(future.result())
+            done += 1
+            progress(round(done / steps * 100))
+        data: Dict[str, Any] = {"battery": battery.result()}
+        progress(round((done + 1) / steps * 100))
 
-    def __init__(self):
-        self.perf_monitor = PerformanceMonitor()
-        self.cached_data: Dict[str, Any] = {}
+    volts = (snapshot.get("battery_status") or [{}])[0].get("Voltage")
+    if data["battery"].get("present") and volts:
+        data["battery"]["voltage"] = round(volts / 1000, 2)
 
-    def shutdown(self):
-        """Release background resources when the application closes."""
+    failed: List[str] = []
+    for name, collect in COLLECTORS.items():
         try:
-            self.perf_monitor.stop()
+            data[name] = collect(snapshot)
         except Exception:
-            pass
+            # One unusual machine must not lose the whole report; the page says what is missing.
+            log.exception("collector %s failed", name)
+            data[name] = {}
+            failed.append(name)
+    missing = [key for group in GROUPS for key in group if key not in snapshot]
+    data["incomplete"] = sorted(set(failed + missing))
+    data["scanned_at"] = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
+    data["score"] = score(data)
+    progress(100)
+    return data
 
-    def collect_all_data(self) -> Dict[str, Any]:
-        """Collect all system specs.
 
-        Three external processes are started in parallel - the WMI snapshot, the battery
-        report and the Wi-Fi link query - and every collector then parses from those
-        results. Previously each collector shelled out to PowerShell on its own, which
-        meant sixteen process launches fighting over the CPU; the slowest queries lost
-        that fight and returned nothing, so battery health and Windows activation showed
-        as unavailable on machines that report them perfectly well.
-        """
-        data: Dict[str, Any] = {}
+def score(data: Dict[str, Any]) -> Dict[str, Any]:
+    """100 minus a stated deduction per measured problem.
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-            snapshot_future = executor.submit(collect_snapshot)
-            netsh_future = executor.submit(run_powershell_text, "netsh wlan show interfaces")
-            # Warms the battery-report cache so the battery collector does not have to
-            # wait for powercfg once the snapshot lands.
-            battery_future = executor.submit(prefetch_battery_report)
+    Unknown values are never scored: a machine is not marked down, or praised, for
+    something Windows did not report.
+    """
+    good: List[str] = []
+    issues: List[Dict[str, Any]] = []
 
-            try:
-                snapshot = snapshot_future.result()
-            except Exception:
-                snapshot = {}
-            try:
-                netsh_output = netsh_future.result()
-            except Exception:
-                netsh_output = ""
-            try:
-                battery_future.result()
-            except Exception:
-                pass
+    def issue(points: int, title: str, detail: str):
+        issues.append({"points": points, "title": title, "detail": detail})
 
-        collectors = {
-            "system": lambda: get_system_info(snapshot),
-            "cpu": lambda: get_cpu_info(snapshot),
-            "memory": lambda: get_memory_info(snapshot),
-            "battery": lambda: get_battery_info(snapshot),
-            "storage": lambda: get_storage_info(snapshot),
-            "display": get_display_info,
-            "board": lambda: get_board_and_slots_info(snapshot),
-            "wifi": lambda: get_wifi_info(snapshot, netsh_output),
-            "bluetooth": lambda: get_bluetooth_info(snapshot),
-            "cooling": lambda: get_cooling_info(snapshot),
-            "technical": lambda: get_technical_specs(snapshot),
-        }
+    battery, memory, storage = data["battery"], data.get("memory", {}), data.get("storage", {})
+    system, devices = data.get("system", {}), data.get("devices", {})
 
-        for key, collector in collectors.items():
-            try:
-                data[key] = collector()
-            except Exception:
-                data[key] = {}
-
-        # The GPU view reuses the display enumeration rather than repeating it.
-        try:
-            data["gpu"] = get_gpu_info(data.get("display", {}), snapshot)
-        except Exception:
-            data["gpu"] = {}
-
-        sys_info = data.get("system", {})
-        data["online_specs"] = fetch_online_model_specs(
-            sys_info.get("brand", ""),
-            sys_info.get("model", ""),
-            sys_info.get("system_sku", ""),
-            sys_info.get("serial_number", ""),
-        )
-
-        data["scorecard"] = self._calculate_hardware_scorecard(data)
-        self.cached_data = data
-        return data
-
-    def _calculate_hardware_scorecard(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        """Score the machine's condition from measured values only.
-
-        Every deduction below is tied to something actually read from the hardware. No
-        finding is emitted for data the firmware did not report.
-        """
-        score = MAX_SCORE
-        strengths: List[str] = []
-        warnings: List[str] = []
-
-        battery = data.get("battery", {})
-        memory = data.get("memory", {})
-        storage = data.get("storage", {})
-        cpu = data.get("cpu", {})
-        system = data.get("system", {})
-        cooling = data.get("cooling", {})
-        wifi = data.get("wifi", {})
-        bluetooth = data.get("bluetooth", {})
-        technical = data.get("technical", {})
-
-        # --- Battery ------------------------------------------------------------
-        if battery.get("is_laptop"):
-            health = battery.get("health_percent")
-            if health is None:
-                warnings.append(
-                    "Battery health could not be calculated - this firmware does not report a design capacity."
-                )
-            elif health >= 90:
-                strengths.append(f"Battery is in excellent condition ({health}% of its original capacity).")
-            elif health >= 80:
-                strengths.append(f"Battery health is good ({health}% of original capacity).")
-                score -= PENALTY_BATTERY_GOOD
-            elif health >= 70:
-                warnings.append(f"Moderate battery wear - {health}% of original capacity remains.")
-                score -= PENALTY_BATTERY_MODERATE
-            elif health >= 50:
-                warnings.append(f"Battery is degraded ({health}% capacity). Budget for a replacement.")
-                score -= PENALTY_BATTERY_DEGRADED
-            else:
-                warnings.append(f"Battery is severely degraded ({health}% capacity). Replacement needed.")
-                score -= PENALTY_BATTERY_CRITICAL
+    health = battery.get("health")
+    if health is not None:
+        if health >= 80:
+            good.append(f"Battery holds {health}% of its design capacity")
         else:
-            strengths.append("Desktop system - runs on continuous AC power, no battery wear to consider.")
+            points = 10 if health >= 70 else 25 if health >= 50 else 40
+            issue(points, f"Battery is down to {health}% of its design capacity",
+                  "Expect shorter run time." if health >= 50 else "Plan on replacing it.")
+    elif system.get("is_laptop") and not battery.get("present"):
+        issue(20, "No battery detected in this laptop", "It is missing, disconnected or has failed.")
 
-        # --- Storage ------------------------------------------------------------
-        system_drive = storage.get("system_drive_type", "")
-        if "NVMe" in system_drive:
-            strengths.append("Windows runs from an NVMe SSD - the fastest common storage type.")
-        elif "SSD" in system_drive:
-            strengths.append("Windows runs from an SSD.")
-        elif "HDD" in system_drive:
-            warnings.append(
-                "Windows is installed on a mechanical hard drive. Boot and application load times "
-                "will feel slow; moving to an SSD is the single biggest speed upgrade available."
-            )
-            score -= PENALTY_HDD_SYSTEM_DRIVE
+    for drive in storage.get("drives", []):
+        if drive["health"] in ("Warning", "Unhealthy"):
+            issue(40, f"{drive['model']} reports: {drive['health'].lower()}", "Back up its data now.")
+        if drive["errors"]:
+            issue(25, f"{drive['model']} has {drive['errors']} uncorrected errors", "Back up its data now.")
+        if drive["life_left"] is not None and drive["life_left"] <= 20:
+            issue(15, f"{drive['model']} has {drive['life_left']}% of its rated life left", "Plan a replacement.")
+    drives = storage.get("drives", [])
+    if drives and all(d["health"] == "Healthy" for d in drives):
+        good.append(f"{'All ' + str(len(drives)) + ' drives report' if len(drives) > 1 else 'The drive reports'} healthy")
+    kind = storage.get("system_kind") or ""
+    if "HDD" in kind:
+        issue(15, "Windows runs from a hard disk", "Moving it to an SSD is the biggest speed upgrade available.")
+    elif "SSD" in kind:
+        good.append(f"Windows runs from an {kind}" if kind.startswith("N") else f"Windows runs from a {kind}")
+    for volume in storage.get("volumes", []):
+        if volume["is_system"] and volume["percent"] >= 90:
+            issue(5, f"{volume['letter']} is {volume['percent']:.0f}% full", f"{volume['free']} left for Windows to work in.")
 
-        unhealthy = [d for d in storage.get("physical_disks", []) if not d.get("is_healthy")]
-        for disk in unhealthy:
-            warnings.append(f"Drive '{disk.get('model')}' is not reporting healthy: {disk.get('health')}.")
-        if unhealthy:
-            score -= PENALTY_DISK_UNHEALTHY
-
-        for part in storage.get("partitions", []):
-            if part.get("percent_used", 0) >= 90:
-                warnings.append(
-                    f"Drive {part.get('drive_letter')} is {part.get('percent_used')}% full "
-                    f"({part.get('free_gb')} GB free). Windows slows down when a volume is this full."
-                )
-                score -= PENALTY_VOLUME_NEARLY_FULL
-                break
-
-        # --- Memory -------------------------------------------------------------
-        # Compare against physically installed capacity, not the OS-visible total.
-        total_ram = memory.get("installed_gb") or memory.get("total_gb", 0)
-        if total_ram >= 16:
-            strengths.append(f"{total_ram} GB of RAM - comfortable for heavy multitasking.")
-        elif total_ram >= 8:
-            strengths.append(f"{total_ram} GB of RAM - adequate for everyday use.")
-        elif total_ram > 0:
-            warnings.append(f"Only {total_ram} GB of RAM. 8 GB or more is recommended for Windows.")
-            score -= PENALTY_LOW_RAM
-
-        if memory.get("dual_channel"):
-            strengths.append(f"{memory.get('channel_mode')} memory is active (full memory bandwidth).")
-        elif memory.get("used_slots") == 1 and memory.get("total_slots", 0) > 1:
-            warnings.append(
-                "Only one memory module is installed. Adding a second matching module enables "
-                "dual-channel mode, which measurably improves integrated-graphics performance."
-            )
-            score -= PENALTY_SINGLE_CHANNEL
-
-        # Mismatched module speeds are a real, commonly missed configuration problem.
-        slots = [s for s in memory.get("slots", []) if s.get("speed_mhz")]
-        rated_speeds = {s["speed_mhz"] for s in slots}
-        if len(rated_speeds) > 1:
-            running = memory.get("primary_speed", "")
-            warnings.append(
-                f"Memory modules have different rated speeds ({', '.join(f'{s} MT/s' for s in sorted(rated_speeds))}); "
-                f"all of them run at the slowest one{f' ({running})' if running else ''}."
-            )
-
-        # --- Processor ----------------------------------------------------------
-        cores = cpu.get("cores_physical", 0)
-        threads = cpu.get("threads_logical", 0)
-        if cores >= 8:
-            strengths.append(f"High core-count processor ({cores} cores / {threads} threads).")
-        elif cores >= 4:
-            strengths.append(f"{cores}-core processor ({threads} threads) - fine for everyday workloads.")
-        elif cores > 0:
-            warnings.append(f"Low core count ({cores} cores / {threads} threads); heavy multitasking will struggle.")
-
-        # --- Windows licensing --------------------------------------------------
-        activation = system.get("activation_status", "")
-        if activation.startswith("Activated"):
-            strengths.append(f"Windows is genuine and activated - {activation}.")
-        elif activation and "determined" not in activation.lower():
-            warnings.append(f"Windows activation: {activation}.")
-            score -= PENALTY_NOT_ACTIVATED
-
-        # --- Cooling, connectivity and peripherals ------------------------------
-        if cooling.get("has_fan"):
-            strengths.append("An active cooling fan is present and reported healthy by firmware.")
-
-        if wifi.get("has_wifi"):
-            strengths.append(f"Wi-Fi adapter present: {wifi.get('adapter_name')}.")
+    installed = memory.get("installed_gb")
+    if installed:
+        if installed < 8:
+            issue(15, f"Only {installed:g} GB of memory", "8 GB is a practical minimum for current Windows.")
         else:
-            warnings.append("No Wi-Fi adapter was detected on this machine.")
+            good.append(f"{installed:g} GB of memory" + (f", {memory['layout'].lower()}" if memory.get("layout") else ""))
+    rated = sorted({m["rated"] for m in memory.get("modules", []) if m["rated"]})
+    if len(rated) > 1:
+        issue(0, "Memory modules have different speed ratings",
+              f"Rated {' and '.join(f'{r} MT/s' for r in rated)}; all run at {memory.get('speed')} MT/s.")
 
-        if bluetooth.get("has_bluetooth"):
-            strengths.append(f"Bluetooth radio present: {bluetooth.get('adapter_name')}.")
+    if system.get("is_activated"):
+        good.append("Windows is activated")
+    elif system.get("is_activated") is False:
+        issue(5, "Windows is not activated", system.get("activation") or "")
+    if str(system.get("tpm") or "").startswith("TPM 2"):
+        good.append("TPM 2.0 is present")
+    if system.get("secure_boot") == "Off":
+        issue(0, "Secure Boot is off", "It can be turned on in the firmware settings.")
+    for camera in devices.get("cameras", []):
+        if not camera["virtual"] and not camera["working"]:
+            issue(5, f"{camera['name']}: {camera['state'].lower()}", "Check it in Device Manager.")
+    for adapter in data.get("gpu", {}).get("adapters", []):
+        if adapter["kind"] != "virtual" and adapter["status"] and adapter["status"] != "Working":
+            issue(20, f"{adapter['name']} is {adapter['status'].lower()}", "Reinstall its driver.")
 
-        if technical.get("has_webcam"):
-            strengths.append(f"Camera detected: {technical.get('webcam')}.")
-
-        score = max(MIN_SCORE, min(MAX_SCORE, score))
-
-        if score >= 90:
-            badge, badge_color = "A+ (Excellent condition)", "#22c55e"
-            summary = "This machine passes every check with no significant wear or bottlenecks found."
-        elif score >= 75:
-            badge, badge_color = "A (Good condition)", "#3b82f6"
-            summary = "A solid machine with healthy core components and normal wear for its age."
-        elif score >= 60:
-            badge, badge_color = "B (Fair - normal wear)", "#eab308"
-            summary = "Serviceable, but review the findings below before relying on or buying this machine."
-        else:
-            badge, badge_color = "C (Needs attention)", "#ef4444"
-            summary = "Significant wear or hardware bottlenecks were found. Servicing or upgrades are recommended."
-
-        return {
-            "score": score,
-            "badge": badge,
-            "badge_color": badge_color,
-            "summary": summary,
-            "strengths": strengths,
-            "warnings": warnings,
-        }
+    issues.sort(key=lambda i: -i["points"])
+    value = max(0, 100 - sum(i["points"] for i in issues))
+    grade = next(label for limit, label in ((90, "Excellent"), (75, "Good"), (55, "Fair"), (0, "Needs attention"))
+                 if value >= limit)
+    return {"value": value, "grade": grade, "good": good, "issues": issues}
